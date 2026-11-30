@@ -2,7 +2,9 @@
 
 A Go daemon that continuously probes TCP/TLS endpoints, measures every phase of
 a connection with strict separation, and writes high-quality datasets
-(CSV / Parquet) for offline analysis in Pandas or any other tool.
+(CSV / Parquet) for offline analysis in Pandas or any other tool. It can also
+send and receive UDP probe packets to measure packet loss, reordering,
+duplication, corruption, and one-way latency.
 
 Built to answer one question: *when latency spikes from 20–30 ms to 5–10 s,
 which phase is responsible?*
@@ -61,6 +63,67 @@ close_ms, close_error, total_ms
 Durations are fractional milliseconds. CSV nulls are written as `NULL`
 (Pandas' default `na_values` already maps them to NaN).
 
+## UDP packet-loss probing
+
+In addition to TCP/TLS probes, the daemon can act as a UDP **sender** and/or
+**listener** to measure packet loss and other delivery problems end-to-end.
+Run the sender on one host and the listener on another, then correlate their
+Parquet files offline (both roles can also run in a single process for loopback
+testing).
+
+- **Sender** (`--udp-send HOST:PORT`) transmits datagrams at a fixed payload
+  size and rate (optionally with jitter). Every packet carries a random
+  `stream_id` (one per sender endpoint), a monotonic `seq`, the sender's
+  wall-clock send time, and a CRC-32C over the payload. Each send is recorded
+  to a `udp_sent` dataset.
+- **Listener** (`--udp-listen [HOST:]PORT`) records every datagram it receives —
+  including ones that are malformed or corrupted — to a `udp_recv` dataset.
+
+Join the two datasets on `stream_id` + `seq`: any `seq` present in `udp_sent`
+but missing from `udp_recv` was lost in flight; a `seq` received more than once
+is a duplicate; a `seq` received out of order is reordering; a `udp_recv` row
+with `crc_ok = false` is corruption.
+
+### Wire format
+
+Each datagram is a 40-byte big-endian header followed by `payload_len` bytes of
+payload:
+
+| offset | field |
+|---|---|
+| 0 | magic (`PMWU`) |
+| 4 | version (1) |
+| 6 | header length (40) |
+| 8 | `stream_id` (u64) |
+| 16 | `seq` (u64) |
+| 24 | `sent_ns` (i64, sender wall clock) |
+| 32 | `payload_len` (u32) |
+| 36 | CRC-32C over the payload (u32) |
+
+### `udp_sent` schema (one row per transmitted packet)
+
+```
+stream_id, seq, sent_at, dest, dest_ip, local_addr,
+payload_len, packet_len, send_ms, send_error
+```
+
+### `udp_recv` schema (one row per received datagram)
+
+```
+stream_id, seq, sent_at, recv_at, src_addr,
+payload_len, actual_len, valid, crc_ok, parse_error, one_way_ms
+```
+
+`valid` is true when the header parsed; `crc_ok` is true when the payload
+checksum matched. For a corrupt packet `valid` is still true (the header is
+intact) and `seq`/`stream_id` are preserved, so you can see *which* packet was
+damaged. For an unparseable datagram (stray traffic, port reuse) the
+header-derived columns are null and `parse_error` names the reason. `one_way_ms`
+is `recv_at − sent_at` and is therefore meaningful only when the sender's and
+listener's clocks are synchronized (NTP/PTP); treat it as a relative signal
+otherwise. Loss, duplicates, and reordering are not stored as columns — they
+are derived from `seq` ordering (see below).
+
 ## Usage
 
 ```console
@@ -76,6 +139,17 @@ $ ./provemewrong --endpoint tls://api.example.com:443,tcp://db.internal:5432 \
 
 # cron-friendly sampling, one test per invocation:
 $ ./provemewrong --once --endpoint api.example.com:443 --output ./data
+
+# Host A: send 1000 packets at 100/s, 512-byte payload, to Parquet:
+$ ./provemewrong --udp-send 10.1.2.3:9999 --udp-size 512 --udp-rate 100 \
+    --udp-count 1000 --format parquet --output ./data
+
+# Host B: listen on UDP/9999 and record arrivals to Parquet:
+$ ./provemewrong --udp-listen :9999 --format parquet --output ./data
+
+# Loopback smoke test in a single process (sender + listener):
+$ ./provemewrong --udp-listen :9999 --udp-send 127.0.0.1:9999 \
+    --udp-count 100 --udp-rate 500 --format parquet --output ./data
 ```
 
 ### Flags (all configuration is via flags — no config file)
@@ -105,6 +179,13 @@ $ ./provemewrong --once --endpoint api.example.com:443 --output ./data
 | `--tls-timeout` | `5s` | Per-attempt TLS handshake budget |
 | `--probe-timeout` | `10s` | HTTP probe read/write budget |
 | `--test-timeout` | `20s` | Total budget for one test |
+| `--udp-send` | *(none)* | Send UDP packets to `HOST:PORT` (repeatable, comma-separable); UDP sender mode |
+| `--udp-listen` | *(none)* | Listen for UDP packets on `[HOST:]PORT`; UDP listener mode |
+| `--udp-size` | `100` | UDP payload bytes per packet (1–65507) |
+| `--udp-rate` | `10` | Packets per second |
+| `--udp-jitter` | `0` | Random extra delay in `[0,J)` added to each send |
+| `--udp-count` | `0` | Total packets per endpoint (`0` = run until stopped) |
+| `--udp-buffer` | `0` | Socket `SO_SNDBUF`/`SO_RCVBUF` bytes (`0` = OS default) |
 
 Run with a systemd unit or any supervisor — the binary *is* the daemon. It
 flushes buffered rows on `SIGINT`/`SIGTERM` and exits cleanly.
@@ -128,6 +209,45 @@ df.groupby(df.started_at.dt.minute)[["tcp_error", "tls_error", "probe_error"]].c
 ```
 
 Parquet files can be read directly with `pandas.read_parquet()` or DuckDB.
+
+### Analyzing UDP packet loss
+
+```python
+import pandas as pd
+import glob
+
+sent = pd.read_parquet(sorted(glob.glob("data/udp-sent-*.parquet"))[-1])
+recv = pd.read_parquet(sorted(glob.glob("data/udp-recv-*.parquet"))[-1])
+
+# Packet loss: seqs sent but never received (for one sender/listener pair; if
+# you ran multiple streams, group by stream_id first).
+sent_seq = set(sent["seq"])
+recv_seq = set(recv.loc[recv["valid"], "seq"])
+lost = sent_seq - recv_seq
+n = len(sent_seq)
+print(f"sent={n} recv={len(recv_seq)} lost={len(lost)} loss_rate={len(lost)/n:.4%}")
+
+# Duplicates: a valid seq received more than once.
+duplicates = recv.loc[recv["valid"], "seq"].duplicated(keep=False).sum()
+
+# Reordering: valid arrivals not in strictly ascending seq order.
+in_order = recv.loc[recv["valid"], "seq"].is_monotonic_increasing
+
+# Corruption: received but the payload CRC failed.
+corrupt = recv.loc[recv["valid"] & ~recv["crc_ok"]]
+
+# Unparseable datagrams (stray traffic, port reuse).
+garbage = recv.loc[~recv["valid"]]
+
+# One-way latency (only meaningful with NTP/PTP-synced clocks) and
+# inter-arrival jitter.
+recv["jitter_ms"] = recv["one_way_ms"].diff().abs()
+recv[["one_way_ms", "jitter_ms"]].describe()
+```
+
+For a single-stream run the `seq` sets above are sufficient; when correlating
+files from multiple senders, group both frames by `stream_id` before comparing
+`seq`.
 
 ## Design notes
 

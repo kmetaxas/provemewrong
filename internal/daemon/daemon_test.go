@@ -44,7 +44,7 @@ func echoListener(t *testing.T) netip.AddrPort {
 func TestOnce(t *testing.T) {
 	dir := t.TempDir()
 	laddr := echoListener(t)
-	sink, err := dataset.NewSink(dir, "once", []dataset.Format{dataset.FormatCSV}, 8, 0)
+	sink, err := dataset.NewProbeSink(dir, "once", []dataset.Format{dataset.FormatCSV}, 8, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func TestOnce(t *testing.T) {
 func TestStopOnCancel(t *testing.T) {
 	dir := t.TempDir()
 	laddr := echoListener(t)
-	sink, err := dataset.NewSink(dir, "cancel", []dataset.Format{dataset.FormatCSV}, 4, 0)
+	sink, err := dataset.NewProbeSink(dir, "cancel", []dataset.Format{dataset.FormatCSV}, 4, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

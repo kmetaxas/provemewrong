@@ -23,7 +23,7 @@ type Config struct {
 	Jitter   time.Duration // random extra delay in [0, Jitter) added to each interval
 	Duration time.Duration // stop after this long; 0 = run forever
 	Once     bool          // run a single test and stop
-	Sink     *dataset.Sink
+	Sink     *dataset.ProbeSink
 	Verbose  bool
 }
 
