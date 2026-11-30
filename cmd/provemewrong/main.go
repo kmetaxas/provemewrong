@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"provemewrong/internal/daemon"
 	"provemewrong/internal/dataset"
 	"provemewrong/internal/probe"
+	"provemewrong/internal/udp"
 )
 
 // version is overridable via -ldflags "-X main.version=...".
@@ -52,6 +54,14 @@ var cli struct {
 	TLSTimeout     time.Duration `help:"Per-attempt TLS handshake budget" default:"5s"`
 	ProbeTimeout   time.Duration `help:"HTTP probe read/write budget" default:"10s"`
 	TestTimeout    time.Duration `help:"Total budget for one test" default:"20s"`
+
+	UDPListen string        `name:"udp-listen" help:"Listen for provemewrong UDP packets on [HOST:]PORT and record arrivals (UDP listener mode)"`
+	UDPSend   []string      `name:"udp-send" help:"Send UDP packets to HOST:PORT (repeatable, comma-separable; UDP sender mode)"`
+	UDPSize   int           `name:"udp-size" help:"UDP payload size in bytes (1..65507)" default:"100"`
+	UDPRate   float64       `name:"udp-rate" help:"UDP send rate in packets per second" default:"10"`
+	UDPJitter time.Duration `name:"udp-jitter" help:"Random extra delay in [0,J) added to each UDP send" default:"0"`
+	UDPCount  int64         `name:"udp-count" help:"Total packets to send per endpoint (0 = unlimited)" default:"0"`
+	UDPBuffer int           `name:"udp-buffer" help:"Socket SO_SNDBUF/SO_RCVBUF bytes (0 = OS default)" default:"0"`
 
 	Verbose bool `help:"Log every test to stderr"`
 	Version bool `help:"Print version and exit"`
@@ -115,8 +125,9 @@ func main() {
 			endpoints = append(endpoints, ep)
 		}
 	}
-	if len(endpoints) == 0 {
-		log.Fatal("error: no endpoints given")
+	udpMode := len(cli.UDPSend) > 0 || cli.UDPListen != ""
+	if len(endpoints) == 0 && !udpMode {
+		log.Fatal("error: no endpoints given (use --endpoint, --udp-send, or --udp-listen)")
 	}
 
 	var formats []dataset.Format
@@ -128,9 +139,9 @@ func main() {
 	defer stop()
 
 	var cfgs []daemon.Config
-	var sinks []*dataset.Sink
+	var sinks []*dataset.ProbeSink
 	for _, ep := range endpoints {
-		sink, err := dataset.NewSink(
+		sink, err := dataset.NewProbeSink(
 			cli.OutputDir,
 			fmt.Sprintf("provemewrong-%s_%s_%s", ep.scheme, ep.host, ep.port),
 			formats, cli.BatchSize, cli.MaxFileSize)
@@ -170,8 +181,88 @@ func main() {
 			ep.scheme, ep.host, ep.port, cli.OutputDir, strings.Join(cli.Format, "+"))
 	}
 
-	err := daemon.RunAll(ctx, cfgs)
+	// UDP sender / listener mode.
+	var udpSenders []udp.SenderConfig
+	var udpListeners []udp.ListenerConfig
+	var sentSinks []*dataset.Sink[udp.Sent]
+	var recvSinks []*dataset.Sink[udp.Recv]
+
+	if cli.UDPSize < 1 || cli.UDPSize > udp.MaxPayloadLen {
+		log.Fatalf("error: --udp-size must be in [1, %d]", udp.MaxPayloadLen)
+	}
+	if cli.UDPRate <= 0 {
+		log.Fatal("error: --udp-rate must be > 0")
+	}
+	for _, arg := range cli.UDPSend {
+		for _, part := range strings.Split(arg, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if _, _, err := net.SplitHostPort(part); err != nil {
+				log.Fatalf("error: --udp-send %q: %v", part, err)
+			}
+			sink, err := udp.NewSentSink(cli.OutputDir,
+				"udp-sent-"+part, formats, cli.BatchSize, cli.MaxFileSize)
+			if err != nil {
+				log.Fatalf("error: %v", err)
+			}
+			sentSinks = append(sentSinks, sink)
+			udpSenders = append(udpSenders, udp.SenderConfig{
+				Dest:       part,
+				PayloadLen: cli.UDPSize,
+				Rate:       cli.UDPRate,
+				Jitter:     cli.UDPJitter,
+				Count:      cli.UDPCount,
+				BufferSize: cli.UDPBuffer,
+				Sink:       sink,
+				Verbose:    cli.Verbose,
+			})
+			log.Printf("udp-send %s (payload=%dB rate=%.1f/s) -> %s (%s)",
+				part, cli.UDPSize, cli.UDPRate, cli.OutputDir, strings.Join(cli.Format, "+"))
+		}
+	}
+	if cli.UDPListen != "" {
+		addr := cli.UDPListen
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			addr = net.JoinHostPort("", addr) // bare PORT -> :PORT (all interfaces)
+		}
+		sink, err := udp.NewRecvSink(cli.OutputDir, "udp-recv", formats, cli.BatchSize, cli.MaxFileSize)
+		if err != nil {
+			log.Fatalf("error: %v", err)
+		}
+		recvSinks = append(recvSinks, sink)
+		udpListeners = append(udpListeners, udp.ListenerConfig{
+			Addr:       addr,
+			BufferSize: cli.UDPBuffer,
+			Sink:       sink,
+			Verbose:    cli.Verbose,
+		})
+		log.Printf("udp-listen %s -> %s (%s)", addr, cli.OutputDir, strings.Join(cli.Format, "+"))
+	}
+
+	// Run TCP probing and UDP traffic concurrently. Each subsystem is only
+	// started when it has work; the first one to finish (normally or with an
+	// error) cancels the shared context so the rest shut down cleanly.
+	var runners []func(context.Context) error
+	if len(cfgs) > 0 {
+		runners = append(runners, func(ctx context.Context) error { return daemon.RunAll(ctx, cfgs) })
+	}
+	if len(udpSenders) > 0 || len(udpListeners) > 0 {
+		runners = append(runners, func(ctx context.Context) error { return udp.RunAll(ctx, udpSenders, udpListeners) })
+	}
+	err := runConcurrent(ctx, runners)
 	for _, s := range sinks {
+		if cerr := s.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	for _, s := range sentSinks {
+		if cerr := s.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	for _, s := range recvSinks {
 		if cerr := s.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
@@ -180,4 +271,32 @@ func main() {
 		log.Fatalf("error: %v", err)
 	}
 	log.Print("shutdown complete")
+}
+
+// runConcurrent runs each runner in its own goroutine and returns the first
+// error. The first runner to finish — normally or with an error — cancels the
+// shared context so the others stop, then it waits for all to return.
+func runConcurrent(ctx context.Context, runners []func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(runners))
+	for _, r := range runners {
+		r := r
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := r(ctx); err != nil {
+				errCh <- err
+			}
+			cancel()
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		return err
+	}
+	return nil
 }

@@ -60,7 +60,7 @@ func csvFiles(dir string) []string {
 
 func TestSinkCSV(t *testing.T) {
 	dir := t.TempDir()
-	sink, err := NewSink(dir, "test_example.com_443", []Format{FormatCSV}, 2, 0)
+	sink, err := NewProbeSink(dir, "test_example.com_443", []Format{FormatCSV}, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestSinkCSV(t *testing.T) {
 
 func TestSinkParquetRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	sink, err := NewSink(dir, "test_example.com_443", []Format{FormatParquet}, 2, 0)
+	sink, err := NewProbeSink(dir, "test_example.com_443", []Format{FormatParquet}, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestSinkParquetRoundTrip(t *testing.T) {
 
 func TestSinkRotation(t *testing.T) {
 	dir := t.TempDir()
-	sink, err := NewSink(dir, "test_example.com_443", []Format{FormatCSV}, 2, 512)
+	sink, err := NewProbeSink(dir, "test_example.com_443", []Format{FormatCSV}, 2, 512)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +201,7 @@ func TestSinkRotation(t *testing.T) {
 
 func TestSinkDNSFailureRow(t *testing.T) {
 	dir := t.TempDir()
-	sink, err := NewSink(dir, "test_example.com_443", []Format{FormatCSV}, 8, 0)
+	sink, err := NewProbeSink(dir, "test_example.com_443", []Format{FormatCSV}, 8, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
